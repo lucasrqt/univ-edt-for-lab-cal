@@ -37,6 +37,20 @@ $EDITOR .env
 | `CHECK_INTERVAL_MINUTES` | How often to check the feed                                | `30`         |
 | `STATE_FILE`             | Where the record of synced classes is kept                 | `state.json` |
 
+### Getting the ADE `.shu` link (Université de Rennes)
+
+1. Go to <https://planning.univ-rennes.fr/direct/myplanning.jsp> and log in with
+   your UR teacher account.
+2. Click the **export** button in ADE: the second button in the bottom-left corner,
+   in the *Options* box.
+3. A popup opens. Select the dates to export: from **1 September** to **1 July**.
+4. Once the date range is selected, click **Generate**. Leave the default calendar
+   options.
+5. Copy the `.shu` link and put it in `.env` as `CALENDAR_URL`.
+
+The link only covers the dates you selected. Generate a new one at the start of
+each academic year.
+
 ### Finding your CalDAV URL (Zimbra)
 
 For Zimbra the URL looks like this, with `@` written as `%40`:
