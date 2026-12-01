@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Watch a university ADE calendar (ICS feed) and email calendar invites.
+"""Sync a university ADE timetable (ICS feed) into a CalDAV calendar.
 
-- New class       -> invite (METHOD:REQUEST)
-- Changed class   -> updated invite, same UID + higher SEQUENCE, which replaces
-                     the old meeting in your calendar
-- Removed class   -> cancellation (METHOD:CANCEL)
+- New class      -> event created in the calendar
+- Changed class  -> event updated in place
+- Removed class  -> event deleted
 
 Configuration is read from a .env file next to this script (see .env.example).
 """
@@ -16,20 +15,15 @@ import json
 import logging
 import os
 import re
-import smtplib
-import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
-from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from icalendar import Calendar, Event, vCalAddress
+from icalendar import Calendar, Event
 
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("edt-sync")
@@ -46,42 +40,30 @@ def load_config():
             raise SystemExit(f"Missing {name} in .env")
         return value
 
-    def secret(name, user):
-        """Password from .env, or else from the system keyring (service "edt-sync")."""
-        value = os.getenv(name)
-        if value or not user:
-            return value or ""
+    user = req("CALDAV_USER")
+    password = os.getenv("CALDAV_PASSWORD", "")
+    if not password:  # fall back to the system keyring (service "edt-sync")
         try:
             import keyring
-            return keyring.get_password("edt-sync", user) or ""
+            password = keyring.get_password("edt-sync", user) or ""
         except Exception as e:
-            log.warning("Could not read %s from the keyring: %s", name, e)
-            return ""
+            log.warning("Could not read the password from the keyring: %s", e)
+    if not password:
+        raise SystemExit(f"No password: set CALDAV_PASSWORD in .env or run "
+                         f"'.venv/bin/python -m keyring set edt-sync {user}'")
 
     state_file = Path(os.getenv("STATE_FILE", "state.json"))
-    caldav_url = os.getenv("CALDAV_URL", "")
-    # In CalDAV mode no email is sent, so the mail settings are optional.
-    mail = os.getenv if caldav_url else req
     return {
         "calendar_url": req("CALENDAR_URL"),
-        "caldav_url": caldav_url,
-        "caldav_user": os.getenv("CALDAV_USER", ""),
-        "caldav_password": secret("CALDAV_PASSWORD", os.getenv("CALDAV_USER")),
-        "to_email": mail("TO_EMAIL"),
-        "from_email": mail("FROM_EMAIL"),
-        "smtp_host": mail("SMTP_HOST"),
-        "smtp_port": int(os.getenv("SMTP_PORT", "587")),
-        "smtp_user": os.getenv("SMTP_USER", ""),
-        "smtp_password": secret("SMTP_PASSWORD", os.getenv("SMTP_USER")),
-        "smtp_security": os.getenv("SMTP_SECURITY", "starttls").lower(),  # starttls | ssl | none
-        "smtp_verify_cert": os.getenv("SMTP_VERIFY_CERT", "true").lower() == "true",
+        "caldav_url": req("CALDAV_URL"),
+        "caldav_user": user,
+        "caldav_password": password,
         "interval": int(os.getenv("CHECK_INTERVAL_MINUTES", "30")) * 60,
-        "timezone": ZoneInfo(os.getenv("TIMEZONE", "Europe/Paris")),
         "state_file": state_file if state_file.is_absolute() else HERE / state_file,
     }
 
 
-# --------------------------------------------------------------------------- calendar
+# --------------------------------------------------------------------------- ADE feed
 
 def to_utc(value):
     if isinstance(value, datetime):
@@ -118,14 +100,10 @@ def fetch_events(url):
     return events
 
 
-def build_ics(cfg, ev, method, sequence):
-    """method=REQUEST/CANCEL builds an email invite; method=None builds a plain
-    event to store with CalDAV (no METHOD, organizer or attendee)."""
+def build_ics(ev, sequence):
     cal = Calendar()
     cal.add("prodid", "-//univ-edt-for-lab-cal//EN")
     cal.add("version", "2.0")
-    if method:
-        cal.add("method", method)
 
     vev = Event()
     vev.add("uid", ev["uid"])
@@ -136,88 +114,16 @@ def build_ics(cfg, ev, method, sequence):
     vev.add("summary", ev["summary"])
     vev.add("location", ev["location"])
     vev.add("description", ev["description"])
-    vev.add("status", "CANCELLED" if method == "CANCEL" else "CONFIRMED")
-    # Show the slot as busy, not free or tentative.
+    vev.add("status", "CONFIRMED")
+    # Show the slot as busy.
     vev.add("transp", "OPAQUE")
     vev.add("x-microsoft-cdo-busystatus", "BUSY")
-    vev.add("x-microsoft-cdo-intendedstatus", "BUSY")
-
-    if not method:
-        cal.add_component(vev)
-        return cal.to_ical().decode()
-
-    organizer = vCalAddress(f"mailto:{cfg['from_email']}")
-    organizer.params["cn"] = "EDT sync"
-    vev.add("organizer", organizer)
-
-    # Already accepted, and no reply requested.
-    attendee = vCalAddress(f"mailto:{cfg['to_email']}")
-    attendee.params["role"] = "REQ-PARTICIPANT"
-    attendee.params["partstat"] = "ACCEPTED"
-    attendee.params["rsvp"] = "FALSE"
-    vev.add("attendee", attendee)
 
     cal.add_component(vev)
     return cal.to_ical().decode()
 
 
-# --------------------------------------------------------------------------- email
-
-def build_message(cfg, ev, method, sequence, is_update):
-    tz = cfg["timezone"]
-    start = datetime.fromisoformat(ev["start"]).astimezone(tz)
-    end = datetime.fromisoformat(ev["end"]).astimezone(tz)
-
-    prefix = "Cancelled: " if method == "CANCEL" else ("Updated: " if is_update else "")
-    when = f"{start:%a %d/%m %H:%M}-{end:%H:%M}"
-    subject = f"{prefix}{ev['summary']} - {when}"
-    if ev["location"]:
-        subject += f" - {ev['location']}"
-
-    body = (
-        f"Class:    {ev['summary']}\n"
-        f"Room:     {ev['location']}\n"
-        f"Start:    {start:%A %d %B %Y %H:%M}\n"
-        f"End:      {end:%A %d %B %Y %H:%M}\n"
-        f"\n{ev['description']}\n"
-    )
-    if method == "CANCEL":
-        body = "This class was removed from the timetable.\n\n" + body
-
-    ics = build_ics(cfg, ev, method, sequence)
-
-    msg = EmailMessage()
-    msg["From"] = cfg["from_email"]
-    msg["To"] = cfg["to_email"]
-    msg["Subject"] = subject
-    msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid(domain=cfg["from_email"].split("@")[-1])
-    msg.set_content(body)
-    msg.add_alternative(ics, subtype="calendar", params={"method": method})
-    # Some clients (Outlook) prefer a real .ics attachment as well.
-    msg.add_attachment(ics.encode(), maintype="application", subtype="ics", filename="invite.ics")
-    return msg
-
-
-def send(cfg, msg):
-    context = ssl.create_default_context()
-    if not cfg["smtp_verify_cert"]:  # only for local relays with self-signed certs
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-
-    if cfg["smtp_security"] == "ssl":
-        server = smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], context=context, timeout=60)
-    else:
-        server = smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=60)
-    with server:
-        if cfg["smtp_security"] == "starttls":
-            server.starttls(context=context)
-        if cfg["smtp_user"]:
-            server.login(cfg["smtp_user"], cfg["smtp_password"])
-        server.send_message(msg)
-
-
-# --------------------------------------------------------------------------- caldav
+# --------------------------------------------------------------------------- CalDAV
 
 def caldav_request(cfg, method, uid, body=None):
     """PUT or DELETE one event in the CalDAV calendar collection."""
@@ -226,9 +132,8 @@ def caldav_request(cfg, method, uid, body=None):
     req.add_header("User-Agent", "edt-sync")
     if body:
         req.add_header("Content-Type", "text/calendar; charset=utf-8")
-    if cfg["caldav_user"]:
-        token = base64.b64encode(f"{cfg['caldav_user']}:{cfg['caldav_password']}".encode()).decode()
-        req.add_header("Authorization", f"Basic {token}")
+    token = base64.b64encode(f"{cfg['caldav_user']}:{cfg['caldav_password']}".encode()).decode()
+    req.add_header("Authorization", f"Basic {token}")
     try:
         with urllib.request.urlopen(req, timeout=60):
             pass
@@ -255,24 +160,12 @@ def sync(cfg, dry_run=False):
     now = datetime.now(timezone.utc)
 
     if not events and state:
-        log.warning("Feed returned no events; skipping this run to avoid cancelling everything")
+        log.warning("Feed returned no events; skipping this run to avoid deleting everything")
         return
 
-    def dispatch(ev, method, sequence, is_update):
-        if cfg["caldav_url"]:
-            action = "Deleting" if method == "CANCEL" else ("Updating" if is_update else "Adding")
-            log.info("%s%s %s @ %s", "Would do: " if dry_run else "", action, ev["summary"], ev["start"])
-            if not dry_run:
-                if method == "CANCEL":
-                    caldav_request(cfg, "DELETE", ev["uid"])
-                else:
-                    caldav_request(cfg, "PUT", ev["uid"], build_ics(cfg, ev, None, sequence))
-            return
-        msg = build_message(cfg, ev, method, sequence, is_update)
-        log.info("%s %s", "Would send" if dry_run else "Sending", msg["Subject"])
-        if not dry_run:
-            send(cfg, msg)
-            time.sleep(1)  # be gentle with the SMTP server
+    def act(action, ev):
+        log.info("%s%s %s @ %s", "Would do: " if dry_run else "", action, ev["summary"], ev["start"])
+        return not dry_run
 
     # New or changed classes
     for uid, ev in sorted(events.items(), key=lambda kv: kv[1]["start"]):
@@ -282,17 +175,21 @@ def sync(cfg, dry_run=False):
         if old and old["hash"] == ev["hash"]:
             continue
         sequence = old["sequence"] + 1 if old else 0
-        dispatch(ev, "REQUEST", sequence, is_update=bool(old))
-        if not dry_run:
+        if act("Updating" if old else "Adding", ev):
+            caldav_request(cfg, "PUT", uid, build_ics(ev, sequence))
             state[uid] = {**ev, "sequence": sequence}
             save_state(cfg["state_file"], state)
 
     # Classes that disappeared from the feed
     for uid in [u for u in state if u not in events]:
         old = state[uid]
-        if datetime.fromisoformat(old["end"]) >= now:
-            dispatch(old, "CANCEL", old["sequence"] + 1, is_update=True)
-        if not dry_run:
+        if datetime.fromisoformat(old["end"]) < now:
+            # Already over: keep it in the calendar, just forget it.
+            if not dry_run:
+                del state[uid]
+                save_state(cfg["state_file"], state)
+        elif act("Deleting", old):
+            caldav_request(cfg, "DELETE", uid)
             del state[uid]
             save_state(cfg["state_file"], state)
 
@@ -306,7 +203,7 @@ def sync(cfg, dry_run=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--once", action="store_true", help="run a single check and exit (for cron)")
-    parser.add_argument("--dry-run", action="store_true", help="print what would be sent, send nothing")
+    parser.add_argument("--dry-run", action="store_true", help="print what would change, change nothing")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
