@@ -10,6 +10,7 @@ Configuration is read from a .env file next to this script (see .env.example).
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
@@ -18,6 +19,8 @@ import re
 import smtplib
 import ssl
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
@@ -43,17 +46,35 @@ def load_config():
             raise SystemExit(f"Missing {name} in .env")
         return value
 
+    def secret(name, user):
+        """Password from .env, or else from the system keyring (service "edt-sync")."""
+        value = os.getenv(name)
+        if value or not user:
+            return value or ""
+        try:
+            import keyring
+            return keyring.get_password("edt-sync", user) or ""
+        except Exception as e:
+            log.warning("Could not read %s from the keyring: %s", name, e)
+            return ""
+
     state_file = Path(os.getenv("STATE_FILE", "state.json"))
+    caldav_url = os.getenv("CALDAV_URL", "")
+    # In CalDAV mode no email is sent, so the mail settings are optional.
+    mail = os.getenv if caldav_url else req
     return {
         "calendar_url": req("CALENDAR_URL"),
-        "to_email": req("TO_EMAIL"),
-        "from_email": req("FROM_EMAIL"),
-        "smtp_host": os.getenv("SMTP_HOST", "127.0.0.1"),
-        "smtp_port": int(os.getenv("SMTP_PORT", "1025")),
+        "caldav_url": caldav_url,
+        "caldav_user": os.getenv("CALDAV_USER", ""),
+        "caldav_password": secret("CALDAV_PASSWORD", os.getenv("CALDAV_USER")),
+        "to_email": mail("TO_EMAIL"),
+        "from_email": mail("FROM_EMAIL"),
+        "smtp_host": mail("SMTP_HOST"),
+        "smtp_port": int(os.getenv("SMTP_PORT", "587")),
         "smtp_user": os.getenv("SMTP_USER", ""),
-        "smtp_password": os.getenv("SMTP_PASSWORD", ""),
+        "smtp_password": secret("SMTP_PASSWORD", os.getenv("SMTP_USER")),
         "smtp_security": os.getenv("SMTP_SECURITY", "starttls").lower(),  # starttls | ssl | none
-        "smtp_verify_cert": os.getenv("SMTP_VERIFY_CERT", "false").lower() == "true",
+        "smtp_verify_cert": os.getenv("SMTP_VERIFY_CERT", "true").lower() == "true",
         "interval": int(os.getenv("CHECK_INTERVAL_MINUTES", "30")) * 60,
         "timezone": ZoneInfo(os.getenv("TIMEZONE", "Europe/Paris")),
         "state_file": state_file if state_file.is_absolute() else HERE / state_file,
@@ -98,10 +119,13 @@ def fetch_events(url):
 
 
 def build_ics(cfg, ev, method, sequence):
+    """method=REQUEST/CANCEL builds an email invite; method=None builds a plain
+    event to store with CalDAV (no METHOD, organizer or attendee)."""
     cal = Calendar()
     cal.add("prodid", "-//univ-edt-for-lab-cal//EN")
     cal.add("version", "2.0")
-    cal.add("method", method)
+    if method:
+        cal.add("method", method)
 
     vev = Event()
     vev.add("uid", ev["uid"])
@@ -117,6 +141,10 @@ def build_ics(cfg, ev, method, sequence):
     vev.add("transp", "OPAQUE")
     vev.add("x-microsoft-cdo-busystatus", "BUSY")
     vev.add("x-microsoft-cdo-intendedstatus", "BUSY")
+
+    if not method:
+        cal.add_component(vev)
+        return cal.to_ical().decode()
 
     organizer = vCalAddress(f"mailto:{cfg['from_email']}")
     organizer.params["cn"] = "EDT sync"
@@ -173,7 +201,7 @@ def build_message(cfg, ev, method, sequence, is_update):
 
 def send(cfg, msg):
     context = ssl.create_default_context()
-    if not cfg["smtp_verify_cert"]:  # Proton Bridge uses a self-signed cert on localhost
+    if not cfg["smtp_verify_cert"]:  # only for local relays with self-signed certs
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
 
@@ -187,6 +215,26 @@ def send(cfg, msg):
         if cfg["smtp_user"]:
             server.login(cfg["smtp_user"], cfg["smtp_password"])
         server.send_message(msg)
+
+
+# --------------------------------------------------------------------------- caldav
+
+def caldav_request(cfg, method, uid, body=None):
+    """PUT or DELETE one event in the CalDAV calendar collection."""
+    url = cfg["caldav_url"].rstrip("/") + "/" + urllib.parse.quote(uid, safe="") + ".ics"
+    req = urllib.request.Request(url, data=body.encode() if body else None, method=method)
+    req.add_header("User-Agent", "edt-sync")
+    if body:
+        req.add_header("Content-Type", "text/calendar; charset=utf-8")
+    if cfg["caldav_user"]:
+        token = base64.b64encode(f"{cfg['caldav_user']}:{cfg['caldav_password']}".encode()).decode()
+        req.add_header("Authorization", f"Basic {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            pass
+    except urllib.error.HTTPError as e:
+        if not (method == "DELETE" and e.code == 404):  # already gone is fine
+            raise
 
 
 # --------------------------------------------------------------------------- sync
@@ -211,6 +259,15 @@ def sync(cfg, dry_run=False):
         return
 
     def dispatch(ev, method, sequence, is_update):
+        if cfg["caldav_url"]:
+            action = "Deleting" if method == "CANCEL" else ("Updating" if is_update else "Adding")
+            log.info("%s%s %s @ %s", "Would do: " if dry_run else "", action, ev["summary"], ev["start"])
+            if not dry_run:
+                if method == "CANCEL":
+                    caldav_request(cfg, "DELETE", ev["uid"])
+                else:
+                    caldav_request(cfg, "PUT", ev["uid"], build_ics(cfg, ev, None, sequence))
+            return
         msg = build_message(cfg, ev, method, sequence, is_update)
         log.info("%s %s", "Would send" if dry_run else "Sending", msg["Subject"])
         if not dry_run:
