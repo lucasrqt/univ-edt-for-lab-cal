@@ -109,6 +109,20 @@ journalctl --user -u edt-sync -f     # follow the logs
 */30 * * * * cd /home/lucas/Documents/git_repos/univ-edt-for-lab-cal && .venv/bin/python edt_sync.py --once >> edt-sync.log 2>&1
 ```
 
+## No reply needed, shown as busy
+
+Each invite is marked as already accepted (`PARTSTAT=ACCEPTED`), asks for no reply
+(`RSVP=FALSE`), and is shown as busy (`TRANSP:OPAQUE`, plus Outlook's
+`X-MICROSOFT-CDO-BUSYSTATUS:BUSY` and `X-MICROSOFT-CDO-INTENDEDSTATUS:BUSY`).
+
+Whether a class appears in your calendar before you open the email depends on your
+calendar app:
+- **Outlook / Exchange:** usually adds incoming invites on its own. To make sure they
+  are accepted automatically, add a mail rule for messages from `FROM_EMAIL`, or turn
+  on auto-accept in the calendar settings.
+- **Google Calendar:** in Settings → Event settings → *Add invitations to my
+  calendar*, choose *From everyone*.
+
 ## Notes
 
 - If the feed can't be downloaded, the script logs the error and tries again at the

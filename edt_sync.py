@@ -113,15 +113,19 @@ def build_ics(cfg, ev, method, sequence):
     vev.add("location", ev["location"])
     vev.add("description", ev["description"])
     vev.add("status", "CANCELLED" if method == "CANCEL" else "CONFIRMED")
+    # Show the slot as busy, not free or tentative.
     vev.add("transp", "OPAQUE")
+    vev.add("x-microsoft-cdo-busystatus", "BUSY")
+    vev.add("x-microsoft-cdo-intendedstatus", "BUSY")
 
     organizer = vCalAddress(f"mailto:{cfg['from_email']}")
     organizer.params["cn"] = "EDT sync"
     vev.add("organizer", organizer)
 
+    # Already accepted, and no reply requested.
     attendee = vCalAddress(f"mailto:{cfg['to_email']}")
     attendee.params["role"] = "REQ-PARTICIPANT"
-    attendee.params["partstat"] = "NEEDS-ACTION"
+    attendee.params["partstat"] = "ACCEPTED"
     attendee.params["rsvp"] = "FALSE"
     vev.add("attendee", attendee)
 
