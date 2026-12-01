@@ -23,7 +23,7 @@ script records what it has synced in `state.json`, so it only acts on changes.
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-$EDITOR .env
+<editor> .env    # replace <editor> with your editor: code, emacs, gedit, vim, nvim, hx…
 ```
 
 ### `.env` settings
