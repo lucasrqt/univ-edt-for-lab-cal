@@ -110,8 +110,8 @@ so re-syncing updates existing events instead of creating duplicates.
 
 ## Running in the background (systemd user service)
 
-Create `~/.config/systemd/user/edt-sync.service`, changing the paths to match where
-you cloned the repo:
+Create `~/.config/systemd/user/edt-sync.service`, **changing the paths to match where
+you cloned the repo**:
 
 ```ini
 [Unit]
@@ -119,8 +119,8 @@ Description=Sync university timetable to work calendar
 After=network-online.target
 
 [Service]
-WorkingDirectory=/home/lucas/Documents/git_repos/univ-edt-for-lab-cal
-ExecStart=/home/lucas/Documents/git_repos/univ-edt-for-lab-cal/.venv/bin/python edt_sync.py
+WorkingDirectory=</path/to/repo>/univ-edt-for-lab-cal
+ExecStart=</path/to/repo>/univ-edt-for-lab-cal/.venv/bin/python edt_sync.py
 Restart=on-failure
 RestartSec=60
 
